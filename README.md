@@ -65,6 +65,16 @@ if that directory isn't on your `PATH`, and checks dependencies.
 ln -s "$PWD/mondeck" ~/bin/mondeck
 ```
 
+Then, with your displays arranged the way you like, capture that layout as the
+baseline:
+
+```sh
+mondeck init
+```
+
+This is optional — mondeck also detects values lazily on first use — but running
+it up front means the first `extend` already knows your exact positions.
+
 ## Usage
 
 ```
@@ -74,6 +84,7 @@ mondeck status <TARGET>    read state, no change        -> ID + ON/OFF
 mondeck extend             side-by-side layout          -> EXTEND
 mondeck mirror             clone primary + secondary    -> MIRROR
 mondeck primary            re-assert primary priority   -> ID
+mondeck init               capture the current layout into the cache
 mondeck list               show outputs, UUIDs, roles
 mondeck reset-cache        clear cached values
 ```
@@ -153,8 +164,10 @@ mirrored won't poison the cache with `0,0`; it falls back to placing the
 secondary to the right of the primary for that press, and captures your real
 offset once you're genuinely extended.
 
-Run **`mondeck reset-cache`** to clear everything and re-detect — useful after
-changing monitors, resolutions, or which display you want as primary.
+Run **`mondeck init`** to (re)capture all values from the current layout in one
+step, or **`mondeck reset-cache`** to clear everything and let it re-detect
+lazily — both are useful after changing monitors, resolutions, or which display
+you want as primary.
 
 ### Editing detected values
 

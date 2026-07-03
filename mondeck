@@ -19,6 +19,7 @@
 #   mondeck extend            side-by-side layout         -> EXTEND
 #   mondeck mirror            clone primary + secondary   -> MIRROR
 #   mondeck primary           re-assert primary priority  -> ID
+#   mondeck init              capture the current layout into the cache
 #   mondeck list              show outputs, UUIDs, roles
 #   mondeck reset-cache       clear cached values
 #
@@ -46,6 +47,7 @@ Usage:
   mondeck extend             side-by-side layout          -> EXTEND
   mondeck mirror             clone primary + secondary    -> MIRROR
   mondeck primary            re-assert primary priority   -> ID
+  mondeck init               capture the current layout into the cache
   mondeck list               show outputs, UUIDs, roles
   mondeck reset-cache        clear cached values
 
@@ -288,6 +290,26 @@ case "$cmd" in
         reassert_primary
         p=$(resolve_primary_name)
         [ -n "$p" ] && printf '%s\n' "$(short "$p")"
+        ;;
+
+    init)
+        # Re-detect everything from the current live layout, overwriting the cache.
+        rm -f "$CACHE"; rmdir "$CACHE_DIR" 2>/dev/null
+        for k in $CACHE_KEYS; do unset "C[$k]"; done
+        p=$(resolve_primary_name); [ -n "$p" ] || die "no primary display detected"
+        s=$(resolve_secondary_name "$p")
+        resolve_primary_pos "$p" >/dev/null
+        if [ -n "$s" ]; then
+            resolve_secondary_pos "$p" "$s" >/dev/null
+            resolve_mode "$p" "$s" >/dev/null
+        fi
+        load_cache
+        echo "mondeck: initialized from current layout"
+        for k in $CACHE_KEYS; do printf '  %-13s %s\n' "$k" "${C[$k]:-<unset>}"; done
+        [ -z "${C[SECONDARY_ID]:-}" ] && \
+            echo "  note: no secondary display detected"
+        [ -n "${C[SECONDARY_ID]:-}" ] && [ -z "${C[SECONDARY_POS]:-}" ] && \
+            echo "  note: secondary position not captured; extend your displays then re-run 'mondeck init'"
         ;;
 
     list)
