@@ -1,0 +1,11 @@
+# Editor / OS cruft
+*~
+*.swp
+*.swo
+*.bak
+.DS_Store
+.idea/
+.vscode/
+
+# mondeck's runtime cache lives in $XDG_CACHE_HOME (~/.cache/mondeck),
+# never inside the repo — listed here only as a reminder.

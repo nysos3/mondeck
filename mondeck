@@ -1,0 +1,242 @@
+#!/usr/bin/env bash
+#
+# mondeck - kscreen-doctor front-end for stream-deck style buttons (KDE Plasma 6).
+#
+# Values (primary/secondary output, positions, mirror mode) are auto-detected
+# from the live display configuration and cached under
+# ${XDG_CACHE_HOME:-~/.cache}/mondeck/config. Detection is lazy and per-key:
+# each value is read + cached the first time it can be read reliably, and reused
+# afterwards. A key that cannot be read yet (e.g. secondary position while the
+# secondary is disabled) is left uncached and re-attempted on a later run.
+#
+# Usage:
+#   mondeck toggle <OUTPUT>   toggle a display on/off     -> ID + ON/OFF
+#   mondeck hdr    <OUTPUT>   toggle HDR on/off           -> ID + HDR/SDR
+#   mondeck status <OUTPUT>   read state, no change       -> ID + ON/OFF
+#   mondeck extend            side-by-side layout         -> EXTEND
+#   mondeck mirror            clone primary + secondary   -> MIRROR
+#   mondeck primary           re-assert primary priority  -> ID
+#   mondeck reset-cache       clear the cached values
+#
+# <OUTPUT> is a kscreen-doctor name, e.g. HDMI-A-1, DP-1.
+
+set -u
+
+SETTLE="0.3"   # pause after an enable before re-asserting priority (fixes a KDE race)
+
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/mondeck"
+CACHE="$CACHE_DIR/config"
+CACHE_KEYS="PRIMARY SECONDARY MODE PRIMARY_POS SECONDARY_POS"
+declare -A C
+
+die()  { printf 'mondeck: %s\n' "$1" >&2; exit 1; }
+
+usage() {
+    sed -n '4,26p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+require_deps() {
+    local d miss=()
+    for d in kscreen-doctor jq; do
+        command -v "$d" >/dev/null 2>&1 || miss+=("$d")
+    done
+    if [ "${#miss[@]}" -gt 0 ]; then
+        printf 'mondeck: missing required command(s): %s\n' "${miss[*]}" >&2
+        printf 'mondeck: needs kscreen-doctor (KDE libkscreen/kscreen) and jq.\n' >&2
+        exit 1
+    fi
+}
+
+# ---- cache -----------------------------------------------------------------
+load_cache() {
+    [ -f "$CACHE" ] || return 0
+    local k v
+    while IFS='=' read -r k v; do
+        case " $CACHE_KEYS " in *" $k "*) C[$k]=$v ;; esac
+    done < "$CACHE"
+}
+
+save_cache() {
+    mkdir -p "$CACHE_DIR"
+    local k
+    { for k in $CACHE_KEYS; do
+        [ -n "${C[$k]:-}" ] && printf '%s=%s\n' "$k" "${C[$k]}"
+      done; } > "$CACHE"
+}
+
+cache_set() { C[$1]=$2; save_cache; }
+
+# ---- helpers ---------------------------------------------------------------
+kd() { kscreen-doctor "$@" >/dev/null 2>&1; }
+kdj() { kscreen-doctor -j 2>/dev/null; }
+
+is_true() { [ "$1" = "true" ]; }
+
+# H1 / D1 / H3 : first letter (uppercased) + trailing digits, computed live.
+short() {
+    local n=$1 num=""
+    [[ $n =~ ([0-9]+)$ ]] && num=${BASH_REMATCH[1]}
+    printf '%s%s' "${n:0:1}" "$num" | tr '[:lower:]' '[:upper:]'
+}
+
+field() {  # <output> <bool-field> -> true|false
+    kdj | jq -r --arg n "$1" --arg k "$2" \
+        'first(.outputs[]|select(.name==$n)|.[$k]) // false'
+}
+
+# ---- detection (all print a value or nothing) ------------------------------
+det_primary() {
+    kdj | jq -r '
+        [ .outputs[] | select(.enabled==true) ]
+        | ( ( map(select(.priority==1)) | .[0] ) // ( sort_by(.priority) | .[0] ) )
+        | .name // empty'
+}
+
+det_secondary() {  # <primary>
+    kdj | jq -r --arg p "$1" '
+        [ .outputs[] | select(.connected==true) | select(.name!=$p) ]
+        | ( ( map(select(.enabled==true)) | sort_by(.priority) | .[0] ) // .[0] )
+        | .name // empty'
+}
+
+det_pos() {  # <output>  (only when enabled)
+    kdj | jq -r --arg n "$1" '
+        first(.outputs[]|select(.name==$n)|select(.enabled==true)
+              | "\(.pos.x),\(.pos.y)") // empty'
+}
+
+det_secondary_pos() {  # <primary> <secondary>  (only when enabled AND not overlapping primary)
+    kdj | jq -r --arg p "$1" --arg s "$2" '
+        ( first(.outputs[]|select(.name==$p).pos) ) as $pp
+        | first(.outputs[]|select(.name==$s)|select(.enabled==true)
+                | select($pp==null or .pos.x!=$pp.x or .pos.y!=$pp.y)
+                | "\(.pos.x),\(.pos.y)") // empty'
+}
+
+det_mode() {  # <primary> <secondary> -> a mode both support, preferring primary's current
+    kdj | jq -r --arg p "$1" --arg s "$2" '
+        ( first(.outputs[]|select(.name==$p)) ) as $P
+        | ( first(.outputs[]|select(.name==$s)) ) as $S
+        | ( first($P.modes[]|select(.id==$P.currentModeId).name) ) as $cur
+        | [ $S.modes[].name ] as $sn
+        | [ $P.modes[].name ] as $pn
+        | ( if ($cur != null and ($sn|index($cur))) then $cur
+            else ( $pn - ( $pn - $sn ) )[0] end ) // empty'
+}
+
+primary_width() {  # <output>
+    kdj | jq -r --arg n "$1" 'first(.outputs[]|select(.name==$n).size.width) // 1920'
+}
+
+# ---- resolvers: cache first, else detect + cache ---------------------------
+resolve_primary() {
+    [ -n "${C[PRIMARY]:-}" ] && { printf '%s' "${C[PRIMARY]}"; return; }
+    local v; v=$(det_primary); [ -n "$v" ] && cache_set PRIMARY "$v"
+    printf '%s' "$v"
+}
+resolve_secondary() {  # <primary>
+    [ -n "${C[SECONDARY]:-}" ] && { printf '%s' "${C[SECONDARY]}"; return; }
+    local v; v=$(det_secondary "$1"); [ -n "$v" ] && cache_set SECONDARY "$v"
+    printf '%s' "$v"
+}
+resolve_primary_pos() {  # <primary>
+    [ -n "${C[PRIMARY_POS]:-}" ] && { printf '%s' "${C[PRIMARY_POS]}"; return; }
+    local v; v=$(det_pos "$1"); [ -n "$v" ] && cache_set PRIMARY_POS "$v"
+    printf '%s' "$v"
+}
+resolve_secondary_pos() {  # <primary> <secondary>  (may print empty -> caller falls back)
+    [ -n "${C[SECONDARY_POS]:-}" ] && { printf '%s' "${C[SECONDARY_POS]}"; return; }
+    local v; v=$(det_secondary_pos "$1" "$2"); [ -n "$v" ] && cache_set SECONDARY_POS "$v"
+    printf '%s' "$v"
+}
+resolve_mode() {  # <primary> <secondary>
+    [ -n "${C[MODE]:-}" ] && { printf '%s' "${C[MODE]}"; return; }
+    local v; v=$(det_mode "$1" "$2"); [ -n "$v" ] && cache_set MODE "$v"
+    printf '%s' "$v"
+}
+
+reassert_primary() {  # pin cached/detected primary to priority 1 if it is enabled
+    local p; p=$(resolve_primary)
+    [ -n "$p" ] || return 0
+    is_true "$(field "$p" enabled)" && kd output."$p".priority.1
+}
+
+# ---- commands --------------------------------------------------------------
+cmd=${1:-}
+
+case "$cmd" in
+    ''|help|-h|--help) usage; exit 0 ;;
+    reset-cache)
+        rm -f "$CACHE"; rmdir "$CACHE_DIR" 2>/dev/null
+        echo "mondeck: cache cleared"; exit 0 ;;
+esac
+
+require_deps
+load_cache
+
+case "$cmd" in
+    toggle)
+        dev=${2:-}; [ -n "$dev" ] || die "usage: mondeck toggle <OUTPUT>"
+        resolve_primary >/dev/null   # lock in primary from pre-change state
+        if is_true "$(field "$dev" enabled)"; then
+            kd output."$dev".disable
+        else
+            kd output."$dev".enable
+            sleep "$SETTLE"
+            reassert_primary
+        fi
+        is_true "$(field "$dev" enabled)" && state=ON || state=OFF
+        printf '%s\n%s\n' "$(short "$dev")" "$state"
+        ;;
+
+    hdr)
+        dev=${2:-}; [ -n "$dev" ] || die "usage: mondeck hdr <OUTPUT>"
+        if is_true "$(field "$dev" hdr)"; then
+            kd output."$dev".hdr.disable
+        else
+            kd output."$dev".hdr.enable
+        fi
+        is_true "$(field "$dev" hdr)" && state=HDR || state=SDR
+        printf '%s\n%s\n' "$(short "$dev")" "$state"
+        ;;
+
+    status)
+        dev=${2:-}; [ -n "$dev" ] || die "usage: mondeck status <OUTPUT>"
+        is_true "$(field "$dev" enabled)" && state=ON || state=OFF
+        printf '%s\n%s\n' "$(short "$dev")" "$state"
+        ;;
+
+    extend)
+        p=$(resolve_primary);        [ -n "$p" ] || die "no enabled display detected"
+        s=$(resolve_secondary "$p"); [ -n "$s" ] || die "extend needs a second connected display"
+        ppos=$(resolve_primary_pos "$p"); [ -n "$ppos" ] || ppos="0,0"
+        spos=$(resolve_secondary_pos "$p" "$s")
+        [ -n "$spos" ] || spos="$(primary_width "$p"),0"   # transient default, not cached
+        kd output."$p".enable output."$p".priority.1 output."$p".position."$ppos" \
+           output."$s".enable output."$s".priority.2 output."$s".position."$spos"
+        echo EXTEND
+        ;;
+
+    mirror)
+        p=$(resolve_primary);        [ -n "$p" ] || die "no enabled display detected"
+        s=$(resolve_secondary "$p"); [ -n "$s" ] || die "mirror needs a second connected display"
+        m=$(resolve_mode "$p" "$s")
+        if [ -n "$m" ]; then
+            kd output."$p".enable output."$p".priority.1 output."$p".mode."$m" output."$p".position.0,0 \
+               output."$s".enable output."$s".priority.2 output."$s".mode."$m" output."$s".position.0,0
+        else
+            kd output."$p".enable output."$p".priority.1 output."$p".position.0,0 \
+               output."$s".enable output."$s".priority.2 output."$s".position.0,0
+        fi
+        echo MIRROR
+        ;;
+
+    primary)
+        reassert_primary
+        p=$(resolve_primary)
+        [ -n "$p" ] && printf '%s\n' "$(short "$p")"
+        ;;
+
+    *)
+        usage >&2; exit 2 ;;
+esac
